@@ -1,0 +1,41 @@
+# Multi-agent Docker Compose stack running two independent HKUDS/nanobot instances
+# (Hedy Lamarr and Richard Feynman) from a single shared base image (`bbchat-nanobot-base:latest`),
+# connected natively to the local BotBrain Chat server over `botbrain-local_default`.
+#
+# Usage:
+#   docker build -t bbchat-nanobot-base:latest -f docker/Dockerfile .
+#   docker compose -f docker/compose.agents.yaml up -d
+
+name: bbchat-nanobot-agents
+
+services:
+  nanobot-hedy:
+    image: bbchat-nanobot-base:latest
+    container_name: nanobot-hedy
+    restart: unless-stopped
+    env_file:
+      - ./data/hedy/.env
+    volumes:
+      - ./data/hedy:/root/.nanobot
+    environment:
+      TZ: "America/New_York"
+    networks:
+      - botbrain-net
+
+  nanobot-richard:
+    image: bbchat-nanobot-base:latest
+    container_name: nanobot-richard
+    restart: unless-stopped
+    env_file:
+      - ./data/richard/.env
+    volumes:
+      - ./data/richard:/root/.nanobot
+    environment:
+      TZ: "America/New_York"
+    networks:
+      - botbrain-net
+
+networks:
+  botbrain-net:
+    external: true
+    name: ${BOTBRAIN_DOCKER_NETWORK:-botbrain-local_default}

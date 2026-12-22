@@ -1,0 +1,704 @@
+"""Native BotBrain Chat WebSocket/REST channel plugin for HKUDS/nanobot.
+
+Discovered automatically via `[project.entry-points."nanobot.channels"]`:
+    bbchat = "bbchat_nanobot:BotBrainChatChannel"
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import random
+import re
+import time
+import uuid
+from collections import deque
+from typing import Any
+from urllib.parse import urlencode
+
+try:
+    import aiohttp
+except ImportError:  # Allows running pure-Python unit tests without aiohttp installed
+    aiohttp = None  # type: ignore[assignment]
+
+from .config import BbchatNanobotSettings
+from .richtext import markdown_to_richtext
+
+try:
+    from nanobot.bus.events import OutboundMessage
+    from nanobot.channels.base import BaseChannel
+except ImportError:  # Allows standalone unit testing without nanobot installed
+    class BaseChannel:  # type: ignore[no-redef]
+        name: str = "base"
+        display_name: str = "Base"
+        send_progress: bool = False
+        send_tool_hints: bool = False
+        show_reasoning: bool = False
+
+        def __init__(self, config: Any, bus: Any, *, network: Any = None):
+            self.config = config
+            self.bus = bus
+            self._running = False
+
+    class OutboundMessage:  # type: ignore[no-redef]
+        def __init__(
+            self,
+            channel: str,
+            chat_id: str,
+            content: str,
+            reply_to: str | None = None,
+            metadata: dict[str, Any] | None = None,
+        ):
+            self.channel = channel
+            self.chat_id = chat_id
+            self.content = content
+            self.reply_to = reply_to
+            self.metadata = metadata or {}
+
+
+_NO_REPLY_RE = re.compile(
+    r"^\s*(?:[`*_~]*)(?:"
+    r"\[\[\s*NO_REPLY\s*\]\]"
+    r"|\[\s*NO_REPLY\s*\]"
+    r"|NO_REPLY"
+    r"|<\s*no_reply\s*/?>"
+    r"|\[\s*no\s+reply(?:\s+sent|\s+needed)?\s*\]"
+    r"|\(\s*no\s+reply(?:\s+sent|\s+needed)?\s*\)"
+    r"|no\s+reply\s+needed\.?"
+    r")(?:[`*_~]*)\s*$",
+    flags=re.IGNORECASE,
+)
+
+_INTERNAL_NOTICE_PREFIXES = (
+    "⚡ Interrupting current task",
+    "↪ Redirected current run",
+    "[interrupt:",
+    "Stopped before this turn started.",
+    "Operation interrupted: retrying empty response",
+    "💾 Self-improvement review",
+)
+
+
+def is_silent_no_reply(text: str | None) -> bool:
+    """Return True if the model intentionally requested silence via NO_REPLY."""
+    if not text or not str(text).strip():
+        return True
+    return bool(_NO_REPLY_RE.match(str(text).strip()))
+
+
+def is_internal_notice(text: str | None) -> bool:
+    stripped = str(text or "").strip()
+    return any(stripped.startswith(p) for p in _INTERNAL_NOTICE_PREFIXES)
+
+
+def _mentions_handle(plain_text: str, body: Any, handle: str, user_id: str) -> bool:
+    if handle:
+        pat = rf"(?:^|[^A-Za-z0-9_])@{re.escape(handle)}(?:[^A-Za-z0-9_]|$)"
+        if re.search(pat, plain_text, flags=re.IGNORECASE):
+            return True
+    if user_id and body is not None:
+        try:
+            if f'"user_id":"{user_id}"' in json.dumps(body, separators=(",", ":")):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _extract_all_mentions(plain_text: str) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for m in re.finditer(r"(?:^|[^A-Za-z0-9_])@([A-Za-z0-9_.-]+)", plain_text):
+        h = m.group(1).lower()
+        if h not in seen:
+            seen.add(h)
+            out.append(f"@{h}")
+    return out
+
+
+def _strip_my_mention(plain_text: str, my_handle: str) -> str:
+    if not my_handle:
+        return plain_text.strip()
+    cleaned = re.sub(
+        rf"(?:^|(?<=\s))@{re.escape(my_handle)}\b[:,]?\s*",
+        "",
+        plain_text,
+        flags=re.IGNORECASE,
+    ).strip()
+    return cleaned or plain_text.strip()
+
+
+class BotBrainChatChannel(BaseChannel):
+    """First-class HKUDS/nanobot channel plugin for self-hosted BotBrain Chat."""
+
+    name = "bbchat"
+    display_name = "BotBrain Chat"
+    send_progress = False
+    send_tool_hints = False
+    show_reasoning = False
+    show_compaction_notices = False
+
+    def __init__(self, config: Any, bus: Any, *, network: Any = None):
+        super().__init__(config, bus, network=network)
+        self.settings = BbchatNanobotSettings.resolve(config)
+        self._session: Any = None
+        self._ws: Any = None
+        self._stop_event = asyncio.Event()
+
+        self._bot_user_id = ""
+        self._bot_handle = ""
+        self._bot_display_name = ""
+        self._last_event_seq: int | None = None
+
+        self._channels_cache: dict[str, dict[str, Any]] = {}
+        self._users_cache: dict[str, dict[str, Any]] = {}
+        self._dedup_set: set[str] = set()
+        self._dedup_order: deque[str] = deque()
+        self._participated_threads: set[str] = set()
+        self._backfilled_threads: set[str] = set()
+        self._unmentioned_reply_times: dict[str, list[float]] = {}
+
+        # Leading-edge + trailing-coalesce debounce for multi-participant rooms
+        self._last_room_activity: dict[str, float] = {}
+        self._pending_batches: dict[str, dict[str, Any]] = {}
+
+    @classmethod
+    def default_config(cls) -> dict[str, Any]:
+        return {
+            "enabled": False,
+            "url": "",
+            "token": "",
+            "allowFrom": ["*"],
+            "groupDmMode": "organic",
+            "channelMode": "mention",
+            "replyMode": "thread",
+            "autoJoinThreads": True,
+            "groupDebounceMs": 2500,
+            "maxUnmentionedBurst": 6,
+            "threadBackfillLimit": 20,
+        }
+
+    def progress_transport_defaults(self) -> tuple[bool, bool] | None:
+        return (False, False)
+
+    # --- HTTP helpers ---
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.settings.token}",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+
+    async def _api(
+        self, method: str, path: str, payload: dict[str, Any] | None = None
+    ) -> Any:
+        if not self._session:
+            return None
+        url = f"{self.settings.url}{path}"
+        try:
+            async with self._session.request(
+                method, url, headers=self._headers(), json=payload
+            ) as resp:
+                if resp.status >= 400:
+                    body = await resp.text()
+                    self.logger.warning(
+                        "BotBrain Chat {} {} -> HTTP {}: {}",
+                        method,
+                        path,
+                        resp.status,
+                        body[:300],
+                    )
+                    return None
+                if resp.status == 204:
+                    return {"ok": True}
+                return await resp.json()
+        except Exception as exc:
+            self.logger.warning("BotBrain Chat {} {} failed: {}", method, path, exc)
+            return None
+
+    async def _refresh_caches(self) -> None:
+        chans = await self._api("GET", "/v1/channels?limit=200")
+        if isinstance(chans, dict):
+            chans = chans.get("channels") or []
+        if isinstance(chans, list):
+            for ch in chans:
+                cid = ch.get("id")
+                if cid:
+                    self._channels_cache[str(cid)] = ch
+
+        users = await self._api("GET", "/v1/users?limit=200")
+        if isinstance(users, dict):
+            users = users.get("users") or []
+        if isinstance(users, list):
+            for u in users:
+                uid = u.get("id")
+                if uid:
+                    self._users_cache[str(uid)] = u
+
+    async def _get_channel(self, channel_id: str) -> dict[str, Any]:
+        ch = self._channels_cache.get(channel_id)
+        if ch:
+            return ch
+        await self._refresh_caches()
+        return self._channels_cache.get(
+            channel_id, {"id": channel_id, "name": channel_id, "kind": "public", "member_ids": []}
+        )
+
+    async def _get_user(self, user_id: str) -> dict[str, Any]:
+        u = self._users_cache.get(user_id)
+        if u:
+            return u
+        await self._refresh_caches()
+        return self._users_cache.get(
+            user_id, {"id": user_id, "handle": user_id, "display_name": user_id}
+        )
+
+    def _build_ws_url(self) -> str:
+        ws_base = re.sub(r"^http", "ws", self.settings.url, count=1, flags=re.IGNORECASE)
+        params: dict[str, str] = {"token": self.settings.token}
+        if self._last_event_seq is not None and self._last_event_seq > 0:
+            params["after_seq"] = str(self._last_event_seq)
+        return f"{ws_base}/ws?{urlencode(params)}"
+
+    async def _fetch_thread_backfill(self, root_id: str, current_msg_id: str) -> str:
+        if root_id in self._backfilled_threads or self.settings.thread_backfill_limit <= 0:
+            return ""
+        self._backfilled_threads.add(root_id)
+        data = await self._api("GET", f"/v1/messages/{root_id}?include_thread=true")
+        if not isinstance(data, dict):
+            return ""
+        prior: list[dict[str, Any]] = []
+        root_msg = data.get("message")
+        if isinstance(root_msg, dict) and str(root_msg.get("id", "")) != current_msg_id:
+            prior.append(root_msg)
+        for rep in data.get("replies") or []:
+            if isinstance(rep, dict) and str(rep.get("id", "")) != current_msg_id:
+                prior.append(rep)
+        if not prior:
+            return ""
+        lines = ["[Thread context — prior messages in this thread:]"]
+        for m in prior[-self.settings.thread_backfill_limit :]:
+            a = await self._get_user(str(m.get("author_id", "")))
+            who = a.get("display_name") or a.get("handle") or "Member"
+            lines.append(f"- {who} (@{a.get('handle', '')}): {str(m.get('plain_text') or '').strip()}")
+        lines.append("[Latest message:]")
+        return "\n".join(lines) + "\n"
+
+    async def _build_room_context_header(
+        self,
+        ch: dict[str, Any],
+        author: dict[str, Any],
+        msg_id: str,
+        explicit_mentions: list[str],
+        thread_root_id: str | None,
+        batch_count: int = 1,
+    ) -> str:
+        ch_kind = str(ch.get("kind", "public"))
+        ch_name = str(ch.get("name", ""))
+        room_label = {
+            "direct": "dm",
+            "group_direct": f'group_dm ("{ch_name}")',
+            "public": f"channel (#{ch_name})",
+            "private": f"private_channel (#{ch_name})",
+        }.get(ch_kind, ch_kind)
+
+        member_labels: list[str] = []
+        for uid in (ch.get("member_ids") or [])[:12]:
+            u = await self._get_user(str(uid))
+            dn = u.get("display_name")
+            h = u.get("handle")
+            if dn and h:
+                member_labels.append(f"{dn} (@{h})")
+            elif h:
+                member_labels.append(f"@{h}")
+        members_str = ", ".join(member_labels) if member_labels else "unknown"
+
+        sender_name = author.get("display_name") or author.get("handle") or "Member"
+        sender_handle = author.get("handle") or ""
+        sender_str = f"{sender_name} (@{sender_handle})" if sender_handle else sender_name
+
+        if self._bot_display_name and self._bot_handle:
+            my_tag = f"{self._bot_display_name} (@{self._bot_handle})"
+        elif self._bot_handle:
+            my_tag = f"@{self._bot_handle}"
+        else:
+            my_tag = "me"
+
+        mentions_part = f" | mentions={', '.join(explicit_mentions)}" if explicit_mentions else ""
+        batch_part = f" | batch={batch_count} messages" if batch_count > 1 else ""
+        scope_str = f"thread (root={thread_root_id})" if thread_root_id else "top-level"
+
+        return (
+            f"[bbchat context: you={my_tag} | room={room_label} | members={members_str} | "
+            f"sender={sender_str} | message_id={msg_id}{mentions_part}{batch_part} | scope={scope_str}]\n"
+        )
+
+    # --- Inbound pipeline with leading-edge + trailing coalescing ---
+
+    async def _dispatch_items(self, items: list[dict[str, Any]]) -> None:
+        if not items:
+            return
+        latest = items[-1]
+        ch = latest["ch"]
+        channel_id = latest["channel_id"]
+        is_direct_1on1 = latest["is_direct_1on1"]
+        is_any_dm = latest["is_any_dm"]
+        thread_root_id = latest["thread_root_id"]
+        effective_thread_id = latest["effective_thread_id"]
+        author = latest["author"]
+        author_id = latest["author_id"]
+        msg_id = latest["msg_id"]
+
+        if len(items) == 1:
+            clean_text = latest["clean_text"]
+            if not clean_text.startswith("/") and not is_direct_1on1:
+                header = await self._build_room_context_header(
+                    ch, author, msg_id, latest["explicit_mentions"], thread_root_id, 1
+                )
+                content = header + clean_text
+            else:
+                content = clean_text
+        else:
+            all_mentions = list(
+                dict.fromkeys(m for it in items for m in it["explicit_mentions"])
+            )
+            lines = []
+            for it in items:
+                a = it["author"]
+                dn = a.get("display_name") or a.get("handle") or "Member"
+                h = a.get("handle") or ""
+                who = f"{dn} (@{h})" if h else dn
+                lines.append(f"- {who} [message_id={it['msg_id']}]: {it['clean_text']}")
+            header = await self._build_room_context_header(
+                ch, author, msg_id, all_mentions, thread_root_id, len(items)
+            )
+            content = (
+                f"{header}[Coalesced room activity ({len(items)} recent messages):]\n"
+                + "\n".join(lines)
+            )
+
+        # Unified room/thread session key so all Group DM participants share context
+        session_key = (
+            f"bbchat:{channel_id}:thread:{effective_thread_id}"
+            if effective_thread_id
+            else f"bbchat:{channel_id}"
+        )
+
+        target_thread = thread_root_id if is_any_dm else effective_thread_id
+        metadata = {
+            "message_id": msg_id,
+            "channel_id": channel_id,
+            "channel_kind": str(ch.get("kind", "public")),
+            "channel_name": str(ch.get("name", "")),
+            "thread_root_id": target_thread,
+            "sender_handle": str(author.get("handle") or ""),
+            "sender_name": str(author.get("display_name") or ""),
+        }
+
+        await self._handle_message(
+            sender_id=author_id,
+            chat_id=channel_id,
+            content=content,
+            metadata=metadata,
+            session_key=session_key,
+            is_dm=is_direct_1on1,
+        )
+
+    async def _flush_batch(self, bucket: str) -> None:
+        entry = self._pending_batches.pop(bucket, None)
+        if not entry:
+            return
+        self._last_room_activity[bucket] = time.monotonic()
+        try:
+            await self._dispatch_items(entry["items"])
+        except Exception as exc:
+            self.logger.error("Coalesced inbound dispatch error in {}: {}", bucket, exc)
+
+    async def _handle_inbound_message(self, msg: dict[str, Any]) -> None:
+        msg_id = str(msg.get("id") or "")
+        author_id = str(msg.get("author_id") or "")
+        channel_id = str(msg.get("channel_id") or "")
+        if not msg_id or not channel_id or author_id == self._bot_user_id:
+            return
+
+        if msg_id in self._dedup_set:
+            return
+        self._dedup_set.add(msg_id)
+        self._dedup_order.append(msg_id)
+        while len(self._dedup_order) > 4000:
+            self._dedup_set.discard(self._dedup_order.popleft())
+
+        plain_text = str(msg.get("plain_text") or "").strip()
+        if not plain_text or is_internal_notice(plain_text):
+            return
+
+        ch = await self._get_channel(channel_id)
+        ch_kind = str(ch.get("kind", "public"))
+        ch_name = str(ch.get("name", channel_id))
+        is_direct_1on1 = ch_kind == "direct"
+        is_group_dm = ch_kind == "group_direct"
+        is_any_dm = is_direct_1on1 or is_group_dm
+        thread_root_id = str(msg["thread_root_id"]) if msg.get("thread_root_id") else None
+
+        if self.settings.allowed_channels and not is_any_dm:
+            if (
+                channel_id.lower() not in self.settings.allowed_channels
+                and ch_name.lower() not in self.settings.allowed_channels
+            ):
+                return
+
+        has_mention = _mentions_handle(
+            plain_text, msg.get("body"), self._bot_handle, self._bot_user_id
+        )
+        all_mentions = _extract_all_mentions(plain_text)
+        in_participated_thread = bool(
+            self.settings.auto_join_threads
+            and thread_root_id
+            and thread_root_id in self._participated_threads
+        )
+
+        if is_group_dm:
+            if self.settings.group_dm_mode == "mention" and not has_mention and not in_participated_thread:
+                return
+        elif not is_direct_1on1:
+            is_free = (
+                channel_id.lower() in self.settings.free_response_channels
+                or ch_name.lower() in self.settings.free_response_channels
+            )
+            if (
+                self.settings.channel_mode == "mention"
+                and not is_free
+                and not has_mention
+                and not in_participated_thread
+            ):
+                return
+
+        bucket = thread_root_id or channel_id
+        if has_mention:
+            self._unmentioned_reply_times.pop(bucket, None)
+        elif not is_direct_1on1 and self.settings.max_unmentioned_burst > 0:
+            now = time.monotonic()
+            recent = [t for t in self._unmentioned_reply_times.get(bucket, []) if now - t < 60.0]
+            self._unmentioned_reply_times[bucket] = recent
+            if len(recent) >= self.settings.max_unmentioned_burst:
+                self.logger.info(
+                    "Circuit-breaker pausing unmentioned wake in {} ({} replies/60s)",
+                    bucket,
+                    len(recent),
+                )
+                return
+
+        clean_text = _strip_my_mention(plain_text, self._bot_handle) if has_mention else plain_text
+        if not clean_text:
+            return
+
+        effective_thread_id = thread_root_id
+        if not effective_thread_id and not is_any_dm and self.settings.reply_mode == "thread":
+            effective_thread_id = msg_id
+
+        if thread_root_id:
+            prefix = await self._fetch_thread_backfill(thread_root_id, msg_id)
+            if prefix:
+                clean_text = prefix + clean_text
+            self._participated_threads.add(thread_root_id)
+        elif effective_thread_id:
+            self._participated_threads.add(effective_thread_id)
+            self._backfilled_threads.add(effective_thread_id)
+
+        author = await self._get_user(author_id)
+        item = {
+            "msg": msg,
+            "msg_id": msg_id,
+            "author_id": author_id,
+            "channel_id": channel_id,
+            "ch": ch,
+            "is_direct_1on1": is_direct_1on1,
+            "is_any_dm": is_any_dm,
+            "thread_root_id": thread_root_id,
+            "effective_thread_id": effective_thread_id,
+            "explicit_mentions": all_mentions,
+            "author": author,
+            "clean_text": clean_text,
+        }
+
+        debounce_sec = self.settings.group_debounce_ms / 1000.0
+        now_mono = time.monotonic()
+        last_act = self._last_room_activity.get(bucket, 0.0)
+        within_burst = (now_mono - last_act) < debounce_sec
+        should_coalesce = (
+            not is_direct_1on1
+            and not has_mention
+            and not clean_text.startswith("/")
+            and debounce_sec > 0
+            and (bucket in self._pending_batches or within_burst)
+        )
+        self._last_room_activity[bucket] = now_mono
+
+        if not should_coalesce:
+            pending = self._pending_batches.pop(bucket, None)
+            if pending:
+                pending["handle"].cancel()
+                await self._dispatch_items(pending["items"] + [item])
+            else:
+                await self._dispatch_items([item])
+            return
+
+        loop = asyncio.get_running_loop()
+        existing = self._pending_batches.get(bucket)
+        if existing:
+            existing["handle"].cancel()
+            existing["items"].append(item)
+            existing["handle"] = loop.call_later(
+                debounce_sec, lambda b=bucket: asyncio.create_task(self._flush_batch(b))
+            )
+        else:
+            handle = loop.call_later(
+                debounce_sec, lambda b=bucket: asyncio.create_task(self._flush_batch(b))
+            )
+            self._pending_batches[bucket] = {"items": [item], "handle": handle}
+
+    # --- BaseChannel required lifecycle & outbound delivery ---
+
+    async def start(self) -> None:
+        if not self.settings.url or not self.settings.token:
+            raise RuntimeError(
+                "BotBrain Chat channel requires url & token in config (or BBCHAT_URL & BBCHAT_TOKEN)"
+            )
+
+        self._running = True
+        self._stop_event.clear()
+        self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
+
+        whoami = await self._api("GET", "/v1/auth/whoami")
+        if not isinstance(whoami, dict) or not whoami.get("user"):
+            await self._session.close()
+            self._session = None
+            raise RuntimeError(f"BotBrain Chat auth failed at {self.settings.url}")
+
+        user = whoami["user"]
+        self._bot_user_id = str(user.get("id", ""))
+        self._bot_handle = str(user.get("handle", "")).strip()
+        self._bot_display_name = str(user.get("display_name", "")).strip() or self._bot_handle
+        await self._refresh_caches()
+
+        boot = await self._api("GET", "/v1/bootstrap")
+        if isinstance(boot, dict) and boot.get("latest_event_seq") is not None:
+            try:
+                self._last_event_seq = int(boot["latest_event_seq"])
+            except (TypeError, ValueError):
+                pass
+
+        self.logger.info(
+            "BotBrain Chat authenticated as @{} ({}) on {} (seq={})",
+            self._bot_handle,
+            self._bot_display_name,
+            self.settings.url,
+            self._last_event_seq,
+        )
+
+        delay = 2.0
+        while self._running and not self._stop_event.is_set():
+            try:
+                ws_url = self._build_ws_url()
+                async with self._session.ws_connect(ws_url, heartbeat=25.0) as ws:
+                    self._ws = ws
+                    delay = 2.0
+                    self.logger.info("BotBrain Chat WebSocket live for @{}", self._bot_handle)
+                    async for raw_msg in ws:
+                        if not self._running:
+                            break
+                        if raw_msg.type == aiohttp.WSMsgType.TEXT:
+                            try:
+                                frame = json.loads(raw_msg.data)
+                            except Exception:
+                                continue
+                            if frame.get("type") != "event":
+                                continue
+                            seq = frame.get("seq")
+                            if isinstance(seq, int) and seq > 0:
+                                self._last_event_seq = max(self._last_event_seq or 0, seq)
+                            et = frame.get("event_type")
+                            payload = frame.get("payload") or {}
+                            if et == "channel_upserted" and isinstance(payload.get("channel"), dict):
+                                ch = payload["channel"]
+                                if ch.get("id"):
+                                    self._channels_cache[str(ch["id"])] = ch
+                            elif et == "user_updated" and isinstance(payload.get("user"), dict):
+                                u = payload["user"]
+                                if u.get("id"):
+                                    self._users_cache[str(u["id"])] = u
+                            elif et == "message_created" and isinstance(payload.get("message"), dict):
+                                asyncio.create_task(
+                                    self._handle_inbound_message(payload["message"])
+                                )
+                        elif raw_msg.type in (
+                            aiohttp.WSMsgType.CLOSE,
+                            aiohttp.WSMsgType.CLOSED,
+                            aiohttp.WSMsgType.ERROR,
+                        ):
+                            break
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                if not self._running:
+                    break
+                self.logger.warning(
+                    "BotBrain Chat WS disconnected ({}) — reconnecting in {:.1f}s", exc, delay
+                )
+            finally:
+                self._ws = None
+
+            if not self._running:
+                break
+            jitter = random.uniform(0, 0.5)
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=delay + jitter)
+            except asyncio.TimeoutError:
+                pass
+            delay = min(delay * 2.0, 60.0)
+
+    async def stop(self) -> None:
+        self._running = False
+        self._stop_event.set()
+        for entry in self._pending_batches.values():
+            entry["handle"].cancel()
+        self._pending_batches.clear()
+        if self._ws is not None and not self._ws.closed:
+            await self._ws.close()
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
+            self._session = None
+
+    async def send(self, msg: OutboundMessage) -> None:
+        text = str(msg.content or "")
+        if is_silent_no_reply(text):
+            self.logger.debug("BotBrain Chat suppressing silent NO_REPLY in {}", msg.chat_id)
+            return
+
+        meta = msg.metadata or {}
+        ch_kind = str(meta.get("channel_kind") or "")
+        if ch_kind != "direct" and is_internal_notice(text):
+            return
+
+        thread_root_id = meta.get("thread_root_id") or None
+        payload = {
+            "body": markdown_to_richtext(text),
+            "thread_root_id": str(thread_root_id) if thread_root_id else None,
+            "broadcast_to_channel": False,
+            "client_mutation_id": str(uuid.uuid4()),
+            "attachments": [],
+        }
+        saved = await self._api("POST", f"/v1/channels/{msg.chat_id}/messages", payload)
+        if isinstance(saved, dict) and saved.get("id"):
+            bucket = str(thread_root_id) if thread_root_id else str(msg.chat_id)
+            now = time.monotonic()
+            recent = [t for t in self._unmentioned_reply_times.get(bucket, []) if now - t < 60.0]
+            recent.append(now)
+            self._unmentioned_reply_times[bucket] = recent
+            self._last_room_activity[bucket] = now
+            if thread_root_id:
+                self._participated_threads.add(str(thread_root_id))
+            self.logger.info(
+                "BotBrain Chat delivered reply -> {} (msg_id={})", msg.chat_id, saved["id"]
+            )

@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bbchat-nanobot-plugin"
+version = "0.1.0"
+description = "Native BotBrain Chat WebSocket/REST channel plugin for HKUDS/nanobot"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = [
+    "aiohttp>=3.9",
+]
+
+[project.entry-points."nanobot.channels"]
+bbchat = "bbchat_nanobot:BotBrainChatChannel"
+
+[tool.setuptools.packages.find]
+include = ["bbchat_nanobot*"]
