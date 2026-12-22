@@ -69,13 +69,30 @@ _NO_REPLY_RE = re.compile(
     flags=re.IGNORECASE,
 )
 
+_EXACT_STATUS_PHRASES = (
+    "compressing context",
+    "context compacted",
+    "context compressed",
+    "unable to compact context",
+    "failed to compact context",
+    "compacting context",
+    "compacting conversation",
+    "compacting history",
+    "compacting session",
+    "compacting memory",
+    "conversation compacted",
+    "session compacted",
+    "summarizing context",
+    "summarizing conversation",
+)
+
 _INTERNAL_NOTICE_PREFIXES = (
-    "⚡ Interrupting current task",
-    "↪ Redirected current run",
+    "⚡ interrupting current task",
+    "↪ redirected current run",
     "[interrupt:",
-    "Stopped before this turn started.",
-    "Operation interrupted: retrying empty response",
-    "💾 Self-improvement review",
+    "stopped before this turn started.",
+    "operation interrupted: retrying empty response",
+    "💾 self-improvement review",
 )
 
 
@@ -86,9 +103,48 @@ def is_silent_no_reply(text: str | None) -> bool:
     return bool(_NO_REPLY_RE.match(str(text).strip()))
 
 
+def _line_is_internal_notice(line: str) -> bool:
+    s = line.strip().lower()
+    if not s:
+        return True
+    if any(s.startswith(p) for p in _INTERNAL_NOTICE_PREFIXES):
+        return True
+    if any(s.startswith(p) for p in _PROVIDER_ERROR_PREFIXES):
+        return True
+    for phrase in _EXACT_STATUS_PHRASES:
+        if s == phrase or (s.startswith(phrase) and s[len(phrase)] in ".!:([—-"):
+            return True
+    return False
+
+
+_PROVIDER_ERROR_PREFIXES = (
+    "⚠️ error:",
+    "⚠ error:",
+    "❌ error:",
+    "the model request failed.",
+    "cannot reach the model provider",
+    "failed to reach model provider",
+    "model provider error",
+    "provider error:",
+    "upstream provider error",
+    "llm request failed",
+    "api request failed",
+)
+
+
 def is_internal_notice(text: str | None) -> bool:
+    """Return True if *text* is a harness compaction/health/provider-error notice."""
     stripped = str(text or "").strip()
-    return any(stripped.startswith(p) for p in _INTERNAL_NOTICE_PREFIXES)
+    if not stripped:
+        return False
+    lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    first_lower = lines[0].lower()
+    if any(first_lower.startswith(p) for p in _PROVIDER_ERROR_PREFIXES):
+        return True
+    # Suppress single-line notices and multi-line status bursts (e.g. "Compressing context...\n\nContext compacted.")
+    return all(_line_is_internal_notice(ln) for ln in lines)
 
 
 def _mentions_handle(plain_text: str, body: Any, handle: str, user_id: str) -> bool:
@@ -676,11 +732,15 @@ class BotBrainChatChannel(BaseChannel):
             self.logger.debug("BotBrain Chat suppressing silent NO_REPLY in {}", msg.chat_id)
             return
 
-        meta = msg.metadata or {}
-        ch_kind = str(meta.get("channel_kind") or "")
-        if ch_kind != "direct" and is_internal_notice(text):
+        if is_internal_notice(text):
+            self.logger.warning(
+                "BotBrain Chat suppressing internal health/provider notice in {}: {}",
+                msg.chat_id,
+                text.strip().splitlines()[0][:140],
+            )
             return
 
+        meta = msg.metadata or {}
         thread_root_id = meta.get("thread_root_id") or None
         payload = {
             "body": markdown_to_richtext(text),

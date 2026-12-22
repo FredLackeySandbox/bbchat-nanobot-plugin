@@ -26,7 +26,21 @@ class TestBbchatNanobotPlugin(unittest.TestCase):
 
     def test_internal_notice_filter(self):
         self.assertTrue(is_internal_notice("⚡ Interrupting current task"))
+        self.assertTrue(is_internal_notice("Compressing context..."))
+        self.assertTrue(is_internal_notice("Compressing context...\n\nContext compacted."))
+        self.assertTrue(is_internal_notice("Unable to compact context."))
+        self.assertTrue(
+            is_internal_notice(
+                "The model request failed. Check the provider configuration or service status and try again."
+            )
+        )
+        self.assertTrue(
+            is_internal_notice(
+                "⚠️ Error: Cannot reach the model provider at https://openrouter.ai/api/v1/chat/completions.\nDetail line"
+            )
+        )
         self.assertFalse(is_internal_notice("Hello team!"))
+        self.assertFalse(is_internal_notice("Compressing context in distributed systems is interesting."))
 
     def test_settings_resolve(self):
         s = BbchatNanobotSettings.resolve(
