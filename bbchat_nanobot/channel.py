@@ -69,6 +69,50 @@ _NO_REPLY_RE = re.compile(
     flags=re.IGNORECASE,
 )
 
+_REACT_DIRECTIVE_RE = re.compile(r"\[\[\s*REACT\s*:\s*([^\]]+?)\s*\]\]", flags=re.IGNORECASE)
+
+_EMOJI_TO_SHORTCODE: dict[str, str] = {
+    "👍": "thumbsup",
+    "👎": "thumbsdown",
+    "✅": "white_check_mark",
+    "🔥": "fire",
+    "🎉": "tada",
+    "❤️": "heart",
+    "❤": "heart",
+    "👀": "eyes",
+    "🚀": "rocket",
+    "🙌": "raised_hands",
+    "💡": "bulb",
+    "👏": "clap",
+    "😄": "smile",
+    "🤔": "thinking_face",
+}
+_SHORTCODE_TO_EMOJI: dict[str, str] = {v: k for k, v in _EMOJI_TO_SHORTCODE.items()}
+
+
+def extract_reaction_directive(text: str | None) -> tuple[tuple[str, str] | None, str]:
+    """Extract optional `[[REACT:👍]]` directive and strip it so raw tags never leak."""
+    raw = str(text or "").strip()
+    if not raw:
+        return None, ""
+    reaction: tuple[str, str] | None = None
+
+    def _repl(match: re.Match[str]) -> str:
+        nonlocal reaction
+        if reaction is None:
+            token = match.group(1).strip().strip(":")
+            if token:
+                if token in _EMOJI_TO_SHORTCODE:
+                    reaction = (token, _EMOJI_TO_SHORTCODE[token])
+                else:
+                    sc = re.sub(r"\s+", "_", token.lower())
+                    reaction = (_SHORTCODE_TO_EMOJI.get(sc, "👍"), sc)
+        return ""
+
+    remaining = _REACT_DIRECTIVE_RE.sub(_repl, raw).strip()
+    remaining = re.sub(r"^`+\s*`+$", "", remaining).strip()
+    return reaction, remaining
+
 _EXACT_STATUS_PHRASES = (
     "compressing context",
     "context compacted",
@@ -226,9 +270,12 @@ class BotBrainChatChannel(BaseChannel):
         self._initialized_sessions: dict[str, str] = {}
         self._unmentioned_reply_times: dict[str, list[float]] = {}
 
-        # Leading-edge + trailing-coalesce debounce for multi-participant rooms
+        # Leading-edge + trailing-coalesce debounce with peer typing awareness
         self._last_room_activity: dict[str, float] = {}
         self._pending_batches: dict[str, dict[str, Any]] = {}
+        self._peer_typing: dict[str, dict[str, float]] = {}
+        self._typing_tasks: dict[str, asyncio.Task] = {}
+        self._last_inbound_msg_id: dict[str, str] = {}
 
     @classmethod
     def default_config(cls) -> dict[str, Any]:
@@ -424,6 +471,65 @@ class BotBrainChatChannel(BaseChannel):
             return prefix
         return f"{prefix}{sender_str}: "
 
+    # --- Typing awareness helpers ---
+
+    async def _send_typing(self, channel_id: str, thread_root_id: str | None = None) -> None:
+        if self._ws is None or self._ws.closed:
+            return
+        try:
+            await self._ws.send_json({
+                "type": "typing",
+                "channel_id": channel_id,
+                "thread_root_id": thread_root_id,
+            })
+        except Exception:
+            pass
+
+    def _start_typing_loop(self, bucket: str, channel_id: str, thread_root_id: str | None) -> None:
+        self._stop_typing_loop(bucket)
+
+        async def _loop() -> None:
+            try:
+                for _ in range(7):
+                    await self._send_typing(channel_id, thread_root_id)
+                    await asyncio.sleep(4.0)
+            except asyncio.CancelledError:
+                pass
+
+        self._typing_tasks[bucket] = asyncio.create_task(_loop())
+
+    def _stop_typing_loop(self, bucket: str) -> None:
+        task = self._typing_tasks.pop(bucket, None)
+        if task and not task.done():
+            task.cancel()
+
+    def _record_peer_typing(self, channel_id: str, thread_root_id: str | None, user_id: str) -> None:
+        if not channel_id or not user_id or user_id == self._bot_user_id:
+            return
+        bucket = str(thread_root_id or channel_id)
+        self._peer_typing.setdefault(bucket, {})[user_id] = time.monotonic() + 5.5
+
+    def _clear_peer_typing(self, bucket: str, user_id: str) -> None:
+        peers = self._peer_typing.get(bucket)
+        if not peers:
+            return
+        peers.pop(user_id, None)
+        if not peers:
+            self._peer_typing.pop(bucket, None)
+
+    def _is_peer_typing(self, bucket: str) -> bool:
+        peers = self._peer_typing.get(bucket)
+        if not peers:
+            return False
+        now = time.monotonic()
+        expired = [uid for uid, exp in peers.items() if exp <= now]
+        for uid in expired:
+            peers.pop(uid, None)
+        if not peers:
+            self._peer_typing.pop(bucket, None)
+            return False
+        return True
+
     # --- Inbound pipeline with leading-edge + trailing coalescing ---
 
     async def _dispatch_items(self, items: list[dict[str, Any]]) -> None:
@@ -473,6 +579,9 @@ class BotBrainChatChannel(BaseChannel):
         )
 
         target_thread = thread_root_id if is_any_dm else effective_thread_id
+        bucket = str(target_thread or channel_id)
+        self._last_inbound_msg_id[bucket] = msg_id
+        self._start_typing_loop(bucket, channel_id, target_thread)
         metadata = {
             "message_id": msg_id,
             "channel_id": channel_id,
@@ -493,10 +602,21 @@ class BotBrainChatChannel(BaseChannel):
         )
 
     async def _flush_batch(self, bucket: str) -> None:
-        entry = self._pending_batches.pop(bucket, None)
+        entry = self._pending_batches.get(bucket)
         if not entry:
             return
-        self._last_room_activity[bucket] = time.monotonic()
+        now = time.monotonic()
+        max_hold_sec = max(self.settings.group_debounce_ms, self.settings.typing_hold_max_ms) / 1000.0
+        waited = now - entry.get("first_at", now)
+        if self._is_peer_typing(bucket) and waited < max_hold_sec:
+            remaining = max(0.2, min(1.5, max_hold_sec - waited))
+            loop = asyncio.get_running_loop()
+            entry["handle"] = loop.call_later(
+                remaining, lambda b=bucket: asyncio.create_task(self._flush_batch(b))
+            )
+            return
+        self._pending_batches.pop(bucket, None)
+        self._last_room_activity[bucket] = now
         try:
             await self._dispatch_items(entry["items"])
         except Exception as exc:
@@ -566,6 +686,7 @@ class BotBrainChatChannel(BaseChannel):
                 return
 
         bucket = thread_root_id or channel_id
+        self._clear_peer_typing(bucket, author_id)
         if has_mention:
             self._unmentioned_reply_times.pop(bucket, None)
         elif not is_direct_1on1 and self.settings.max_unmentioned_burst > 0:
@@ -617,12 +738,13 @@ class BotBrainChatChannel(BaseChannel):
         now_mono = time.monotonic()
         last_act = self._last_room_activity.get(bucket, 0.0)
         within_burst = (now_mono - last_act) < debounce_sec
+        in_flight = bucket in self._typing_tasks and not self._typing_tasks[bucket].done()
         should_coalesce = (
             not is_direct_1on1
             and not has_mention
             and not clean_text.startswith("/")
             and debounce_sec > 0
-            and (bucket in self._pending_batches or within_burst)
+            and (bucket in self._pending_batches or within_burst or in_flight)
         )
         self._last_room_activity[bucket] = now_mono
 
@@ -647,7 +769,7 @@ class BotBrainChatChannel(BaseChannel):
             handle = loop.call_later(
                 debounce_sec, lambda b=bucket: asyncio.create_task(self._flush_batch(b))
             )
-            self._pending_batches[bucket] = {"items": [item], "handle": handle}
+            self._pending_batches[bucket] = {"items": [item], "handle": handle, "first_at": now_mono}
 
     # --- BaseChannel required lifecycle & outbound delivery ---
 
@@ -719,6 +841,12 @@ class BotBrainChatChannel(BaseChannel):
                                 u = payload["user"]
                                 if u.get("id"):
                                     self._users_cache[str(u["id"])] = u
+                            elif et == "typing_started" and payload.get("channel_id") and payload.get("user_id"):
+                                self._record_peer_typing(
+                                    str(payload["channel_id"]),
+                                    str(payload["thread_root_id"]) if payload.get("thread_root_id") else None,
+                                    str(payload["user_id"]),
+                                )
                             elif et == "message_created" and isinstance(payload.get("message"), dict):
                                 asyncio.create_task(
                                     self._handle_inbound_message(payload["message"])
@@ -755,6 +883,9 @@ class BotBrainChatChannel(BaseChannel):
         for entry in self._pending_batches.values():
             entry["handle"].cancel()
         self._pending_batches.clear()
+        for task in self._typing_tasks.values():
+            task.cancel()
+        self._typing_tasks.clear()
         if self._ws is not None and not self._ws.closed:
             await self._ws.close()
         if self._session is not None and not self._session.closed:
@@ -762,7 +893,32 @@ class BotBrainChatChannel(BaseChannel):
             self._session = None
 
     async def send(self, msg: OutboundMessage) -> None:
+        meta = msg.metadata or {}
+        thread_root_id = meta.get("thread_root_id") or None
+        bucket = str(thread_root_id) if thread_root_id else str(msg.chat_id)
+        self._stop_typing_loop(bucket)
+
         text = str(msg.content or "")
+        reaction, remaining = extract_reaction_directive(text)
+        if reaction:
+            emoji, shortcode = reaction
+            target_msg_id = str(meta.get("message_id") or self._last_inbound_msg_id.get(bucket) or "")
+            if target_msg_id:
+                await self._api(
+                    "POST",
+                    f"/v1/messages/{target_msg_id}/reactions",
+                    {"emoji": emoji, "shortcode": shortcode},
+                )
+                self.logger.info(
+                    "BotBrain Chat delivered reaction {} -> {} (msg_id={})",
+                    emoji,
+                    msg.chat_id,
+                    target_msg_id,
+                )
+            if not remaining or is_silent_no_reply(remaining):
+                return
+            text = remaining
+
         if is_silent_no_reply(text):
             self.logger.debug("BotBrain Chat suppressing silent NO_REPLY in {}", msg.chat_id)
             return
@@ -775,8 +931,6 @@ class BotBrainChatChannel(BaseChannel):
             )
             return
 
-        meta = msg.metadata or {}
-        thread_root_id = meta.get("thread_root_id") or None
         payload = {
             "body": markdown_to_richtext(text),
             "thread_root_id": str(thread_root_id) if thread_root_id else None,
