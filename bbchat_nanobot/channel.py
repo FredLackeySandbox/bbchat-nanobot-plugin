@@ -93,6 +93,15 @@ _INTERNAL_NOTICE_PREFIXES = (
     "stopped before this turn started.",
     "operation interrupted: retrying empty response",
     "💾 self-improvement review",
+    "⚠️ hermes is shutting down",
+    "⚠ hermes is shutting down",
+    "hermes is shutting down",
+    "♻️ gateway online",
+    "♻ gateway online",
+    "gateway online —",
+    "gateway online -",
+    "gateway restarting",
+    "gateway shutting down",
 )
 
 
@@ -152,6 +161,8 @@ def _mentions_handle(plain_text: str, body: Any, handle: str, user_id: str) -> b
         pat = rf"(?:^|[^A-Za-z0-9_])@{re.escape(handle)}(?:[^A-Za-z0-9_]|$)"
         if re.search(pat, plain_text, flags=re.IGNORECASE):
             return True
+    if re.search(r"(?:^|[^A-Za-z0-9_])@(?:channel|here|everyone)(?:[^A-Za-z0-9_]|$)", plain_text, flags=re.IGNORECASE):
+        return True
     if user_id and body is not None:
         try:
             if f'"user_id":"{user_id}"' in json.dumps(body, separators=(",", ":")):
@@ -533,6 +544,10 @@ class BotBrainChatChannel(BaseChannel):
             and thread_root_id
             and thread_root_id in self._participated_threads
         )
+
+        member_ids = [str(uid) for uid in (ch.get("member_ids") or [])]
+        if self._bot_user_id and member_ids and self._bot_user_id not in member_ids:
+            return
 
         if is_group_dm:
             if self.settings.group_dm_mode == "mention" and not has_mention and not in_participated_thread:
