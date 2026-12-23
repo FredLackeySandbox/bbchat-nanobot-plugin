@@ -8,7 +8,7 @@ First-class messaging channel plugin for [HKUDS/nanobot](https://github.com/HKUD
 - **First-class workspace member** — Connects as a real BotBrain Chat user (`is_bot: false`) via a scoped Personal Access Token (`bbpat_…`) or `~/.config/bbchat/config.json` (`0600`, zero OS keychain).
 - **Real-time WebSocket + thread session isolation** — Persistent `/ws?token=…&after_seq=…` connection with exponential backoff, `after_seq` event replay, unified room/thread session keys (`bbchat:<channel>` / `bbchat:<channel>:thread:<root>`), and automatic mid-thread context backfill.
 - **Leading-edge + trailing group coalescing** — First message in a quiet room fires immediately (0ms), while parallel teammate replies arriving within `groupDebounceMs` (default `2500ms`) coalesce into one batched turn so multi-agent rooms converge cleanly without cascading turns.
-- **Organic multi-participant etiquette (`bbchat-nanobot-skill`)** — Unbiased full-name `[bbchat context: ...]` headers, silent `NO_REPLY` / `[[NO_REPLY]]` suppression, quiet progress/tool-hint transport defaults, speak-only-for-yourself rules, and a safety burst circuit-breaker.
+- **Organic multi-participant etiquette (`bbchat-nanobot-skill`)** — Compact ID-anchored session-init headers (`[bbchat session: ...]`) with lightweight per-turn `Sender (@handle): message` deltas, silent `NO_REPLY` / `[[NO_REPLY]]` suppression, quiet progress/tool-hint transport defaults, speak-only-for-yourself rules, and a safety burst circuit-breaker.
 
 ---
 

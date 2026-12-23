@@ -23,10 +23,11 @@ The BotBrain Chat plugin silently drops `NO_REPLY` (as well as `[[NO_REPLY]]`): 
 
 ## 2. Reading Room Context Before Deciding
 
-Group DMs, channels, and threads include a compact context header:
+Group DMs, channels, and threads open with a compact, ID-anchored session header on Turn 1, followed by clean `Sender (@handle): message` lines on subsequent turns:
 
 ```text
-[bbchat context: you=Hedy Lamarr (@hedy) | room=group_dm ("Hedy Lamarr, Richard Feynman") | members=Joe (@joe), Hedy Lamarr (@hedy), Richard Feynman (@richard) | sender=Joe (@joe) | message_id=... | scope=top-level]
+[bbchat session: you=Hedy Lamarr (@hedy) | room=group_dm id=<channel_id> | members=Hedy Lamarr (@hedy), Joe (@joe), Richard Feynman (@richard)]
+Joe (@joe): Good morning!
 ```
 
 Use natural human judgment from the conversation and room members:

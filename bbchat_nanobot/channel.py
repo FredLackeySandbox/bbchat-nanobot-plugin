@@ -212,6 +212,7 @@ class BotBrainChatChannel(BaseChannel):
         self._dedup_order: deque[str] = deque()
         self._participated_threads: set[str] = set()
         self._backfilled_threads: set[str] = set()
+        self._initialized_sessions: dict[str, str] = {}
         self._unmentioned_reply_times: dict[str, list[float]] = {}
 
         # Leading-edge + trailing-coalesce debounce for multi-participant rooms
@@ -352,23 +353,33 @@ class BotBrainChatChannel(BaseChannel):
     ) -> str:
         ch_kind = str(ch.get("kind", "public"))
         ch_name = str(ch.get("name", ""))
-        room_label = {
-            "direct": "dm",
-            "group_direct": f'group_dm ("{ch_name}")',
-            "public": f"channel (#{ch_name})",
-            "private": f"private_channel (#{ch_name})",
-        }.get(ch_kind, ch_kind)
+        ch_id = str(ch.get("id", ""))
+        ch_name = str(ch.get("name", "")).lstrip("#").strip()
+        if ch_kind == "direct":
+            room_label = f"dm id={ch_id}" if ch_id else "dm"
+        elif ch_kind == "group_direct":
+            room_label = f"group_dm id={ch_id}" if ch_id else "group_dm"
+        elif ch_kind == "private":
+            base = f"private:#{ch_name}" if ch_name else "private"
+            room_label = f"{base} id={ch_id}" if ch_id else base
+        else:
+            base = f"#{ch_name}" if ch_name else ch_kind
+            room_label = f"{base} id={ch_id}" if ch_id else base
 
-        member_labels: list[str] = []
-        for uid in (ch.get("member_ids") or [])[:12]:
-            u = await self._get_user(str(uid))
-            dn = u.get("display_name")
-            h = u.get("handle")
-            if dn and h:
-                member_labels.append(f"{dn} (@{h})")
-            elif h:
-                member_labels.append(f"@{h}")
-        members_str = ", ".join(member_labels) if member_labels else "unknown"
+        member_ids = ch.get("member_ids") or []
+        if len(member_ids) > 20:
+            members_str = f"{len(member_ids)} members"
+        else:
+            member_labels: list[str] = []
+            for uid in member_ids:
+                u = await self._get_user(str(uid))
+                dn = u.get("display_name")
+                h = u.get("handle")
+                if dn and h:
+                    member_labels.append(f"{dn} (@{h})")
+                elif h:
+                    member_labels.append(f"@{h}")
+            members_str = ", ".join(sorted(set(member_labels))) if member_labels else "unknown"
 
         sender_name = author.get("display_name") or author.get("handle") or "Member"
         sender_handle = author.get("handle") or ""
@@ -381,14 +392,26 @@ class BotBrainChatChannel(BaseChannel):
         else:
             my_tag = "me"
 
-        mentions_part = f" | mentions={', '.join(explicit_mentions)}" if explicit_mentions else ""
-        batch_part = f" | batch={batch_count} messages" if batch_count > 1 else ""
-        scope_str = f"thread (root={thread_root_id})" if thread_root_id else "top-level"
+        session_key = f"{ch_id}:thread:{thread_root_id}" if thread_root_id else ch_id
+        prev_sig = self._initialized_sessions.get(session_key)
+        self._initialized_sessions[session_key] = members_str
 
-        return (
-            f"[bbchat context: you={my_tag} | room={room_label} | members={members_str} | "
-            f"sender={sender_str} | message_id={msg_id}{mentions_part}{batch_part} | scope={scope_str}]\n"
-        )
+        lines: list[str] = []
+        if prev_sig is None:
+            thread_part = f" | thread={thread_root_id}" if thread_root_id else ""
+            lines.append(
+                f"[bbchat session: you={my_tag} | room={room_label} | members={members_str}{thread_part}]"
+            )
+        elif prev_sig != members_str:
+            lines.append(f"[bbchat members: {members_str}]")
+
+        if explicit_mentions:
+            lines.append(f"[mentions: {', '.join(explicit_mentions)}]")
+
+        prefix = "\n".join(lines) + "\n" if lines else ""
+        if batch_count > 1:
+            return prefix
+        return f"{prefix}{sender_str}: "
 
     # --- Inbound pipeline with leading-edge + trailing coalescing ---
 
@@ -425,14 +448,11 @@ class BotBrainChatChannel(BaseChannel):
                 dn = a.get("display_name") or a.get("handle") or "Member"
                 h = a.get("handle") or ""
                 who = f"{dn} (@{h})" if h else dn
-                lines.append(f"- {who} [message_id={it['msg_id']}]: {it['clean_text']}")
+                lines.append(f"- {who}: {it['clean_text']}")
             header = await self._build_room_context_header(
                 ch, author, msg_id, all_mentions, thread_root_id, len(items)
             )
-            content = (
-                f"{header}[Coalesced room activity ({len(items)} recent messages):]\n"
-                + "\n".join(lines)
-            )
+            content = header + "\n".join(lines)
 
         # Unified room/thread session key so all Group DM participants share context
         session_key = (
