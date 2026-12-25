@@ -92,6 +92,7 @@ class BbchatNanobotSettings:
     stagger_max_ms: int = 10000
     group_jitter_ms: int = 600
     max_unmentioned_burst: int = 6
+    installation_id: str | None = None
 
     @classmethod
     def resolve(cls, raw_cfg: Any) -> "BbchatNanobotSettings":
@@ -192,5 +193,12 @@ class BbchatNanobotSettings:
                 _get_field(raw_cfg, "maxUnmentionedBurst", "max_unmentioned_burst", default=None)
                 or os.environ.get("BBCHAT_MAX_UNMENTIONED_BURST", "6"),
                 6,
+            ),
+            installation_id=(
+                str(
+                    _get_field(raw_cfg, "installationId", "installation_id", default="")
+                    or os.environ.get("BBCHAT_INSTALLATION_ID", "")
+                ).strip()
+                or None
             ),
         )

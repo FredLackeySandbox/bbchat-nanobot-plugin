@@ -8,13 +8,76 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import random
 import re
 import time
 import uuid
 from collections import deque
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
+
+BBCHAT_CLIENT_ID = "bbchat-nanobot/0.1.0"
+INSTALLATION_ID_FILENAME = ".bbchat-installation-id"
+_INSTALLATION_ID_RE = re.compile(r"^[A-Za-z0-9]{6,16}$")
+
+
+def normalize_installation_id(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    cleaned = str(raw).strip().upper()
+    return cleaned if _INSTALLATION_ID_RE.match(cleaned) else None
+
+
+def resolve_nanobot_home() -> Path:
+    raw = os.environ.get("NANOBOT_HOME", "").strip()
+    return Path(raw) if raw else (Path.home() / ".nanobot")
+
+
+def load_installation_id(
+    state_dir: str | Path | None = None,
+    env_override: str | None = None,
+) -> str | None:
+    for candidate in (env_override, os.environ.get("BBCHAT_INSTALLATION_ID")):
+        norm = normalize_installation_id(candidate)
+        if norm:
+            return norm
+    try:
+        root = Path(state_dir) if state_dir else resolve_nanobot_home()
+        path = root / INSTALLATION_ID_FILENAME
+        if path.is_file():
+            return normalize_installation_id(path.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return None
+
+
+def save_installation_id(
+    raw: str | None,
+    state_dir: str | Path | None = None,
+) -> str | None:
+    norm = normalize_installation_id(raw)
+    if not norm:
+        return None
+    try:
+        root = Path(state_dir) if state_dir else resolve_nanobot_home()
+        root.mkdir(parents=True, exist_ok=True)
+        (root / INSTALLATION_ID_FILENAME).write_text(f"{norm}\n", encoding="utf-8")
+    except Exception:
+        pass
+    return norm
+
+
+def build_ws_hello_frame(
+    client_id: str = BBCHAT_CLIENT_ID,
+    installation_id: str | None = None,
+) -> dict[str, str]:
+    frame: dict[str, str] = {"type": "hello", "client": client_id}
+    norm = normalize_installation_id(installation_id)
+    if norm:
+        frame["installation_id"] = norm
+    return frame
 
 try:
     import aiohttp
@@ -327,6 +390,10 @@ class BotBrainChatChannel(BaseChannel):
         self._bot_user_id = ""
         self._bot_handle = ""
         self._bot_display_name = ""
+        self._state_dir = resolve_nanobot_home()
+        self._installation_id: str | None = load_installation_id(
+            self._state_dir, self.settings.installation_id
+        )
         self._last_event_seq: int | None = None
 
         self._channels_cache: dict[str, dict[str, Any]] = {}
@@ -370,12 +437,33 @@ class BotBrainChatChannel(BaseChannel):
 
     # --- HTTP helpers ---
 
+    def _capture_installation_id(self, raw: str | None) -> None:
+        if self._installation_id is not None:
+            return
+        norm = save_installation_id(raw, self._state_dir)
+        if norm:
+            self._installation_id = norm
+
     def _headers(self) -> dict[str, str]:
-        return {
+        headers = {
             "Authorization": f"Bearer {self.settings.token}",
             "Accept": "application/json",
             "Content-Type": "application/json",
+            "X-BBChat-Client": BBCHAT_CLIENT_ID,
+            "User-Agent": BBCHAT_CLIENT_ID,
         }
+        if self._installation_id:
+            headers["X-BBChat-Installation-Id"] = self._installation_id
+        return headers
+
+    def _ws_headers(self) -> dict[str, str]:
+        headers = {
+            "X-BBChat-Client": BBCHAT_CLIENT_ID,
+            "User-Agent": BBCHAT_CLIENT_ID,
+        }
+        if self._installation_id:
+            headers["X-BBChat-Installation-Id"] = self._installation_id
+        return headers
 
     async def _api(
         self, method: str, path: str, payload: dict[str, Any] | None = None
@@ -387,6 +475,7 @@ class BotBrainChatChannel(BaseChannel):
             async with self._session.request(
                 method, url, headers=self._headers(), json=payload
             ) as resp:
+                self._capture_installation_id(resp.headers.get("X-BBChat-Installation-Id"))
                 if resp.status >= 400:
                     body = await resp.text()
                     self.logger.warning(
@@ -967,6 +1056,8 @@ class BotBrainChatChannel(BaseChannel):
         self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
 
         whoami = await self._api("GET", "/v1/auth/whoami")
+        if isinstance(whoami, dict):
+            self._capture_installation_id(whoami.get("installation_id"))
         if not isinstance(whoami, dict) or not whoami.get("user"):
             await self._session.close()
             self._session = None
@@ -997,9 +1088,10 @@ class BotBrainChatChannel(BaseChannel):
         while self._running and not self._stop_event.is_set():
             try:
                 ws_url = self._build_ws_url()
-                async with self._session.ws_connect(ws_url, heartbeat=25.0) as ws:
+                async with self._session.ws_connect(ws_url, headers=self._ws_headers(), heartbeat=25.0) as ws:
                     self._ws = ws
                     delay = 2.0
+                    await ws.send_json(build_ws_hello_frame(BBCHAT_CLIENT_ID, self._installation_id))
                     self.logger.info("BotBrain Chat WebSocket live for @{}", self._bot_handle)
                     async for raw_msg in ws:
                         if not self._running:
