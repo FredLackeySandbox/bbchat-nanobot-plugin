@@ -86,7 +86,10 @@ class BbchatNanobotSettings:
     allowed_channels: set[str] = field(default_factory=set)
     thread_backfill_limit: int = 20
     group_debounce_ms: int = 2500
-    typing_hold_max_ms: int = 8000
+    typing_hold_max_ms: int = 20000
+    typing_step_ms: int = 4000
+    stagger_min_ms: int = 2000
+    stagger_max_ms: int = 10000
     group_jitter_ms: int = 600
     max_unmentioned_burst: int = 6
 
@@ -162,8 +165,23 @@ class BbchatNanobotSettings:
             ),
             typing_hold_max_ms=_int(
                 _get_field(raw_cfg, "typingHoldMaxMs", "typing_hold_max_ms", default=None)
-                or os.environ.get("BBCHAT_TYPING_HOLD_MAX_MS", "8000"),
-                8000,
+                or os.environ.get("BBCHAT_TYPING_HOLD_MAX_MS", "20000"),
+                20000,
+            ),
+            typing_step_ms=_int(
+                _get_field(raw_cfg, "typingStepMs", "typing_step_ms", default=None)
+                or os.environ.get("BBCHAT_TYPING_STEP_MS", "4000"),
+                4000,
+            ),
+            stagger_min_ms=_int(
+                _get_field(raw_cfg, "staggerMinMs", "stagger_min_ms", default=None)
+                or os.environ.get("BBCHAT_STAGGER_MIN_MS", "2000"),
+                2000,
+            ),
+            stagger_max_ms=_int(
+                _get_field(raw_cfg, "staggerMaxMs", "stagger_max_ms", default=None)
+                or os.environ.get("BBCHAT_STAGGER_MAX_MS", "10000"),
+                10000,
             ),
             group_jitter_ms=_int(
                 _get_field(raw_cfg, "groupJitterMs", "group_jitter_ms", default=None)

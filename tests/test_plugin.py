@@ -1,6 +1,16 @@
+import asyncio
+import time
 import unittest
 
-from bbchat_nanobot.channel import is_internal_notice, is_silent_no_reply
+from bbchat_nanobot.channel import (
+    BotBrainChatChannel,
+    compute_stagger_delay_ms,
+    format_room_update_block,
+    is_direct_mention,
+    is_internal_notice,
+    is_mentioned,
+    is_silent_no_reply,
+)
 from bbchat_nanobot.config import BbchatNanobotSettings
 from bbchat_nanobot.richtext import markdown_to_richtext
 
@@ -55,6 +65,97 @@ class TestBbchatNanobotPlugin(unittest.TestCase):
         self.assertEqual(s.token, "bbpat_test")
         self.assertEqual(s.group_dm_mode, "organic")
         self.assertEqual(s.group_debounce_ms, 1500)
+        self.assertEqual(s.typing_hold_max_ms, 20000)
+        self.assertEqual(s.stagger_min_ms, 2000)
+        self.assertEqual(s.stagger_max_ms, 10000)
+
+    def test_direct_vs_broadcast_mentions_stagger_and_room_updates(self):
+        self.assertTrue(is_direct_mention("Hey @hedy!", "hedy"))
+        self.assertTrue(
+            is_direct_mention(
+                "AST ping",
+                "hedy",
+                {"blocks": [{"inlines": [{"type": "mention", "user_id": "u-hedy"}]}]},
+                "u-hedy",
+            )
+        )
+        self.assertFalse(is_direct_mention("@here status?", "hedy"))
+        self.assertFalse(is_direct_mention("@channel status?", "hedy"))
+        self.assertFalse(is_direct_mention("@everyone status?", "hedy"))
+        self.assertTrue(is_mentioned("@here status?", "hedy"))
+        self.assertTrue(is_mentioned("@everyone status?", "hedy"))
+        self.assertFalse(is_mentioned("Hey @grace", "hedy"))
+
+        self.assertEqual(compute_stagger_delay_ms(is_direct=True, direct_mention=False), 0)
+        self.assertEqual(compute_stagger_delay_ms(is_direct=False, direct_mention=True), 0)
+        self.assertEqual(
+            compute_stagger_delay_ms(
+                is_direct=False, direct_mention=False, recently_participated=True, rng=lambda: 0.0
+            ),
+            1200,
+        )
+        self.assertEqual(
+            compute_stagger_delay_ms(
+                is_direct=False, direct_mention=False, recently_participated=True, rng=lambda: 1.0
+            ),
+            3500,
+        )
+        self.assertEqual(
+            compute_stagger_delay_ms(
+                is_direct=False, direct_mention=False, recently_participated=False, rng=lambda: 0.5
+            ),
+            6000,
+        )
+
+        block = format_room_update_block(
+            ["- Grace Hopper (@grace): Fixed in PR #42."],
+            ["Ada Lovelace (@ada)"],
+        )
+        self.assertIn("[room activity while you waited]", block)
+        self.assertIn("- Grace Hopper (@grace): Fixed in PR #42.", block)
+        self.assertIn("[[REACT:👍]]", block)
+        self.assertIn("[currently typing: Ada Lovelace (@ada)]", block)
+
+    def test_async_typing_hold_in_flush_batch(self):
+        async def _run() -> None:
+            ch = BotBrainChatChannel(
+                {
+                    "url": "http://localhost:8080",
+                    "token": "bbpat_test",
+                    "groupDebounceMs": 30,
+                    "typingHoldMaxMs": 220,
+                    "typingStepMs": 35,
+                },
+                bus=None,
+            )
+            ch._bot_user_id = "u-self"
+            dispatched: list[int] = []
+            typing_now = True
+
+            async def fake_typers(_ch_id: str, _thr_id=None):
+                return [{"user_id": "u-peer", "handle": "grace"}] if typing_now else []
+
+            async def fake_dispatch(items):
+                dispatched.append(len(items))
+
+            ch._get_active_typers = fake_typers  # type: ignore[method-assign]
+            ch._dispatch_items = fake_dispatch  # type: ignore[method-assign]
+
+            ch._pending_batches["ch-1"] = {
+                "items": [{"channel_id": "ch-1", "thread_root_id": None, "msg_id": "m-1"}],
+                "handle": None,
+                "first_at": time.monotonic(),
+            }
+            await ch._flush_batch("ch-1")
+            self.assertEqual(dispatched, [])
+            await asyncio.sleep(0.05)
+            self.assertEqual(dispatched, [])
+
+            typing_now = False
+            await asyncio.sleep(0.08)
+            self.assertEqual(dispatched, [1])
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

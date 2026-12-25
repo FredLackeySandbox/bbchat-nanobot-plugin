@@ -200,13 +200,18 @@ def is_internal_notice(text: str | None) -> bool:
     return all(_line_is_internal_notice(ln) for ln in lines)
 
 
-def _mentions_handle(plain_text: str, body: Any, handle: str, user_id: str) -> bool:
+def is_direct_mention(
+    plain_text: str | None,
+    handle: str,
+    body: Any = None,
+    user_id: str = "",
+) -> bool:
+    """Return True when plain_text or RichText AST directly mentions handle or user_id."""
+    text = str(plain_text or "")
     if handle:
         pat = rf"(?:^|[^A-Za-z0-9_])@{re.escape(handle)}(?:[^A-Za-z0-9_]|$)"
-        if re.search(pat, plain_text, flags=re.IGNORECASE):
+        if re.search(pat, text, flags=re.IGNORECASE):
             return True
-    if re.search(r"(?:^|[^A-Za-z0-9_])@(?:channel|here|everyone)(?:[^A-Za-z0-9_]|$)", plain_text, flags=re.IGNORECASE):
-        return True
     if user_id and body is not None:
         try:
             if f'"user_id":"{user_id}"' in json.dumps(body, separators=(",", ":")):
@@ -214,6 +219,69 @@ def _mentions_handle(plain_text: str, body: Any, handle: str, user_id: str) -> b
         except Exception:
             pass
     return False
+
+
+def is_mentioned(
+    plain_text: str | None,
+    handle: str,
+    body: Any = None,
+    user_id: str = "",
+) -> bool:
+    """Return True when plain_text or RichText AST mentions handle directly or via broadcast."""
+    if is_direct_mention(plain_text, handle, body, user_id):
+        return True
+    text = str(plain_text or "")
+    return bool(
+        re.search(
+            r"(?:^|[^A-Za-z0-9_])@(?:channel|here|everyone)(?:[^A-Za-z0-9_]|$)",
+            text,
+            flags=re.IGNORECASE,
+        )
+    )
+
+
+def _mentions_handle(plain_text: str, body: Any, handle: str, user_id: str) -> bool:
+    return is_mentioned(plain_text, handle, body, user_id)
+
+
+def compute_stagger_delay_ms(
+    *,
+    is_direct: bool,
+    direct_mention: bool,
+    recently_participated: bool = False,
+    min_ms: int = 2000,
+    max_ms: int = 10_000,
+    recent_min_ms: int = 1200,
+    recent_max_ms: int = 3500,
+    rng: Any = None,
+) -> int:
+    if is_direct or direct_mention:
+        return 0
+    r = (rng or random.random)()
+    if recently_participated:
+        lo = max(0, recent_min_ms)
+        hi = max(lo, recent_max_ms)
+        return int(round(lo + r * (hi - lo)))
+    lo = max(0, min_ms)
+    hi = max(lo, max_ms)
+    return int(round(lo + r * (hi - lo)))
+
+
+def format_room_update_block(
+    room_update_lines: list[str] | None = None,
+    active_typers: list[str] | None = None,
+) -> str:
+    """Format pre-LLM live room activity and active typers block."""
+    lines: list[str] = []
+    if room_update_lines:
+        lines.append("[room activity while you waited]")
+        lines.extend(room_update_lines)
+        lines.append(
+            "[etiquette check: if a teammate already covered this, react with [[REACT:👍]] or output NO_REPLY instead of repeating them.]"
+        )
+    if active_typers:
+        lines.append(f"[currently typing: {', '.join(active_typers)}]")
+    return ("\n" + "\n".join(lines)) if lines else ""
 
 
 def _extract_all_mentions(plain_text: str) -> list[str]:
@@ -266,6 +334,7 @@ class BotBrainChatChannel(BaseChannel):
         self._dedup_set: set[str] = set()
         self._dedup_order: deque[str] = deque()
         self._participated_threads: set[str] = set()
+        self._last_spoke_at: dict[str, float] = {}
         self._backfilled_threads: set[str] = set()
         self._initialized_sessions: dict[str, str] = {}
         self._unmentioned_reply_times: dict[str, list[float]] = {}
@@ -289,6 +358,9 @@ class BotBrainChatChannel(BaseChannel):
             "replyMode": "thread",
             "autoJoinThreads": True,
             "groupDebounceMs": 2500,
+            "typingHoldMaxMs": 20000,
+            "staggerMinMs": 2000,
+            "staggerMaxMs": 10000,
             "maxUnmentionedBurst": 6,
             "threadBackfillLimit": 20,
         }
@@ -474,16 +546,36 @@ class BotBrainChatChannel(BaseChannel):
     # --- Typing awareness helpers ---
 
     async def _send_typing(self, channel_id: str, thread_root_id: str | None = None) -> None:
-        if self._ws is None or self._ws.closed:
-            return
+        if self._ws is not None and not self._ws.closed:
+            try:
+                await self._ws.send_json({
+                    "type": "typing",
+                    "channel_id": channel_id,
+                    "thread_root_id": thread_root_id,
+                })
+                return
+            except Exception:
+                pass
         try:
-            await self._ws.send_json({
-                "type": "typing",
-                "channel_id": channel_id,
-                "thread_root_id": thread_root_id,
-            })
+            await self._api(
+                "POST",
+                f"/v1/channels/{channel_id}/typing",
+                {"thread_root_id": thread_root_id},
+            )
         except Exception:
             pass
+
+    async def _get_active_typers(
+        self, channel_id: str, thread_root_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        try:
+            qs = f"?thread_root_id={thread_root_id}" if thread_root_id else ""
+            raw = await self._api("GET", f"/v1/channels/{channel_id}/typing{qs}")
+            if isinstance(raw, dict) and isinstance(raw.get("typers"), list):
+                return raw["typers"]
+        except Exception:
+            pass
+        return []
 
     def _start_typing_loop(self, bucket: str, channel_id: str, thread_root_id: str | None) -> None:
         self._stop_typing_loop(bucket)
@@ -517,20 +609,83 @@ class BotBrainChatChannel(BaseChannel):
         if not peers:
             self._peer_typing.pop(bucket, None)
 
-    def _is_peer_typing(self, bucket: str) -> bool:
+    async def _is_peer_typing(
+        self,
+        bucket: str,
+        channel_id: str = "",
+        thread_root_id: str | None = None,
+    ) -> bool:
         peers = self._peer_typing.get(bucket)
-        if not peers:
-            return False
-        now = time.monotonic()
-        expired = [uid for uid, exp in peers.items() if exp <= now]
-        for uid in expired:
-            peers.pop(uid, None)
-        if not peers:
+        if peers:
+            now = time.monotonic()
+            expired = [uid for uid, exp in peers.items() if exp <= now]
+            for uid in expired:
+                peers.pop(uid, None)
+            if peers:
+                return True
             self._peer_typing.pop(bucket, None)
-            return False
-        return True
+        if channel_id:
+            typers = await self._get_active_typers(channel_id, thread_root_id)
+            if any(str(t.get("user_id") or "") != self._bot_user_id for t in typers):
+                return True
+        return False
 
-    # --- Inbound pipeline with leading-edge + trailing coalescing ---
+    async def _fetch_live_room_snapshot(
+        self,
+        channel_id: str,
+        thread_root_id: str | None,
+        items: list[dict[str, Any]],
+    ) -> tuple[list[str], list[str]]:
+        item_ids = {str(it.get("msg_id") or "") for it in items}
+        created_dates = sorted(
+            str(it.get("created_at") or "") for it in items if it.get("created_at")
+        )
+        oldest_ts = created_dates[0] if created_dates else ""
+        room_update_lines: list[str] = []
+        active_typers: list[str] = []
+        try:
+            msgs: list[dict[str, Any]] = []
+            if thread_root_id:
+                data = await self._api("GET", f"/v1/messages/{thread_root_id}?include_thread=true")
+                if isinstance(data, dict):
+                    if isinstance(data.get("message"), dict):
+                        msgs.append(data["message"])
+                    if isinstance(data.get("replies"), list):
+                        msgs.extend(data["replies"])
+            else:
+                raw = await self._api("GET", f"/v1/channels/{channel_id}/messages?limit=15")
+                if isinstance(raw, list):
+                    msgs = raw
+                elif isinstance(raw, dict) and isinstance(raw.get("messages"), list):
+                    msgs = raw["messages"]
+            typers = await self._get_active_typers(channel_id, thread_root_id)
+            filtered = [
+                m
+                for m in msgs
+                if isinstance(m, dict)
+                and m.get("id")
+                and str(m["id"]) not in item_ids
+                and (not oldest_ts or not m.get("created_at") or str(m["created_at"]) >= oldest_ts)
+            ]
+            filtered.sort(key=lambda m: str(m.get("created_at") or ""))
+            for m in filtered[-8:]:
+                aid = str(m.get("author_id") or m.get("sender_id") or "")
+                txt = str(m.get("plain_text") or m.get("text") or "").strip()
+                if txt and not is_internal_notice(txt):
+                    u = await self._get_user(aid)
+                    dn = u.get("display_name") or u.get("handle") or aid
+                    h = u.get("handle") or aid
+                    room_update_lines.append(f"- {dn} (@{h}): {txt}")
+            for t in typers:
+                if str(t.get("user_id") or "") != self._bot_user_id:
+                    h = str(t.get("handle") or "")
+                    dn = str(t.get("display_name") or h)
+                    active_typers.append(f"{dn} (@{h})")
+        except Exception:
+            pass
+        return room_update_lines, active_typers
+
+    # --- Inbound pipeline with staggered jitter & peer typing awareness ---
 
     async def _dispatch_items(self, items: list[dict[str, Any]]) -> None:
         if not items:
@@ -545,6 +700,14 @@ class BotBrainChatChannel(BaseChannel):
         author = latest["author"]
         author_id = latest["author_id"]
         msg_id = latest["msg_id"]
+
+        room_update_lines: list[str] = []
+        active_typers: list[str] = []
+        is_slash = len(items) == 1 and latest["clean_text"].startswith("/")
+        if not is_direct_1on1 and not is_slash:
+            room_update_lines, active_typers = await self._fetch_live_room_snapshot(
+                channel_id, thread_root_id, items
+            )
 
         if len(items) == 1:
             clean_text = latest["clean_text"]
@@ -570,6 +733,13 @@ class BotBrainChatChannel(BaseChannel):
                 ch, author, msg_id, all_mentions, thread_root_id, len(items)
             )
             content = header + "\n".join(lines)
+
+        if not is_direct_1on1 and not is_slash:
+            if room_update_lines:
+                room_update_lines = [ln for ln in room_update_lines if ln not in content]
+            update_block = format_room_update_block(room_update_lines, active_typers)
+            if update_block:
+                content = content + update_block
 
         # Unified room/thread session key so all Group DM participants share context
         session_key = (
@@ -608,8 +778,13 @@ class BotBrainChatChannel(BaseChannel):
         now = time.monotonic()
         max_hold_sec = max(self.settings.group_debounce_ms, self.settings.typing_hold_max_ms) / 1000.0
         waited = now - entry.get("first_at", now)
-        if self._is_peer_typing(bucket) and waited < max_hold_sec:
-            remaining = max(0.2, min(1.5, max_hold_sec - waited))
+        latest = entry["items"][-1] if entry.get("items") else {}
+        ch_id = str(latest.get("channel_id") or "")
+        thr_id = str(latest["thread_root_id"]) if latest.get("thread_root_id") else None
+        if await self._is_peer_typing(bucket, ch_id, thr_id) and waited < max_hold_sec:
+            step_base = max(0.025, self.settings.typing_step_ms / 1000.0)
+            jittered = step_base * (0.85 + random.random() * 0.4)
+            remaining = max(0.025, min(jittered, max_hold_sec - waited))
             loop = asyncio.get_running_loop()
             entry["handle"] = loop.call_later(
                 remaining, lambda b=bucket: asyncio.create_task(self._flush_batch(b))
@@ -655,8 +830,11 @@ class BotBrainChatChannel(BaseChannel):
             ):
                 return
 
-        has_mention = _mentions_handle(
-            plain_text, msg.get("body"), self._bot_handle, self._bot_user_id
+        direct_mention = is_direct_mention(
+            plain_text, self._bot_handle, msg.get("body"), self._bot_user_id
+        )
+        has_mention = direct_mention or is_mentioned(
+            plain_text, self._bot_handle, msg.get("body"), self._bot_user_id
         )
         all_mentions = _extract_all_mentions(plain_text)
         in_participated_thread = bool(
@@ -732,42 +910,47 @@ class BotBrainChatChannel(BaseChannel):
             "explicit_mentions": all_mentions,
             "author": author,
             "clean_text": clean_text,
+            "direct_mention": direct_mention,
+            "created_at": str(msg.get("created_at") or ""),
         }
+
+        if is_direct_1on1 or clean_text.startswith("/"):
+            await self._dispatch_items([item])
+            return
 
         debounce_sec = self.settings.group_debounce_ms / 1000.0
         now_mono = time.monotonic()
-        last_act = self._last_room_activity.get(bucket, 0.0)
-        within_burst = (now_mono - last_act) < debounce_sec
         in_flight = bucket in self._typing_tasks and not self._typing_tasks[bucket].done()
-        should_coalesce = (
-            not is_direct_1on1
-            and not has_mention
-            and not clean_text.startswith("/")
-            and debounce_sec > 0
-            and (bucket in self._pending_batches or within_burst or in_flight)
+        recently_participated = (now_mono - self._last_spoke_at.get(bucket, 0.0)) < 300.0
+        delay_ms = compute_stagger_delay_ms(
+            is_direct=False,
+            direct_mention=direct_mention,
+            recently_participated=recently_participated,
+            min_ms=self.settings.stagger_min_ms,
+            max_ms=self.settings.stagger_max_ms,
         )
         self._last_room_activity[bucket] = now_mono
 
-        if not should_coalesce:
-            pending = self._pending_batches.pop(bucket, None)
-            if pending:
-                pending["handle"].cancel()
-                await self._dispatch_items(pending["items"] + [item])
-            else:
-                await self._dispatch_items([item])
+        # Direct @self_handle mention (or explicit 0ms stagger + 0ms debounce) dispatches immediately when idle
+        if not in_flight and bucket not in self._pending_batches and (
+            direct_mention or (delay_ms == 0 and debounce_sec == 0)
+        ):
+            await self._dispatch_items([item])
             return
 
+        # Always buffer & stagger non-direct shared-room/broadcast messages so peers spread out organically
+        delay_sec = min(0.25, debounce_sec) if direct_mention else max(0.0, delay_ms / 1000.0)
         loop = asyncio.get_running_loop()
         existing = self._pending_batches.get(bucket)
         if existing:
             existing["handle"].cancel()
             existing["items"].append(item)
             existing["handle"] = loop.call_later(
-                debounce_sec, lambda b=bucket: asyncio.create_task(self._flush_batch(b))
+                delay_sec, lambda b=bucket: asyncio.create_task(self._flush_batch(b))
             )
         else:
             handle = loop.call_later(
-                debounce_sec, lambda b=bucket: asyncio.create_task(self._flush_batch(b))
+                delay_sec, lambda b=bucket: asyncio.create_task(self._flush_batch(b))
             )
             self._pending_batches[bucket] = {"items": [item], "handle": handle, "first_at": now_mono}
 
@@ -946,6 +1129,7 @@ class BotBrainChatChannel(BaseChannel):
             recent.append(now)
             self._unmentioned_reply_times[bucket] = recent
             self._last_room_activity[bucket] = now
+            self._last_spoke_at[bucket] = now
             if thread_root_id:
                 self._participated_threads.add(str(thread_root_id))
             self.logger.info(

@@ -34,8 +34,14 @@ SKILL_DIR="${NANOBOT_HOME}/workspace/skills/bbchat-nanobot-skill"
 mkdir -p "${SKILL_DIR}"
 cp "${SCRIPT_DIR}/skills/bbchat-nanobot-skill/SKILL.md" "${SKILL_DIR}/SKILL.md"
 
+if [ -f "${SCRIPT_DIR}/skills/bbchat-etiquette/SKILL.md" ]; then
+  ETIQUETTE_DIR="${NANOBOT_HOME}/workspace/skills/bbchat-etiquette"
+  mkdir -p "${ETIQUETTE_DIR}"
+  cp "${SCRIPT_DIR}/skills/bbchat-etiquette/SKILL.md" "${ETIQUETTE_DIR}/SKILL.md"
+fi
+
 echo "Installed bbchat-nanobot-plugin (entry point: nanobot.channels -> bbchat)"
-echo "Synced skill -> ${SKILL_DIR}/SKILL.md"
+echo "Synced skills -> ${NANOBOT_HOME}/workspace/skills/"
 echo ""
 echo "Next steps:"
 echo "  1. Enable channels.bbchat in ${NANOBOT_HOME}/config.json (see README.md)."
